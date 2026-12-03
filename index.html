@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>LoRaWAN ChMask Decoder + Spec Alignment</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 950px;
+            margin: 20px auto;
+            line-height: 1.5;
+        }
+
+        label {
+            display: block;
+            margin: 16px 0 6px;
+            font-weight: bold;
+        }
+
+        select,
+        textarea,
+        input {
+            width: 100%;
+            padding: 10px;
+            box-sizing: border-box;
+            font-size: 15px;
+        }
+
+        textarea {
+            height: 260px;
+            font-family: monospace;
+        }
+
+        button {
+            padding: 14px;
+            width: 100%;
+            background: #0069d9;
+            color: white;
+            border: none;
+            cursor: pointer;
+            font-size: 1.1em;
+            margin-top: 12px;
+        }
+
+        #output {
+            margin-top: 30px;
+            border: 1px solid #777;
+            padding: 20px;
+            background: #f8f9fa;
+            white-space: pre-wrap;
+        }
+
+        .error {
+            color: #c0392b;
+            font-weight: bold;
+        }
+
+        .warning {
+            color: #e67e22;
+            font-weight: bold;
+            background: #fff8e1;
+            padding: 4px 8px;
+            border-radius: 4px;
+        }
+
+        .note {
+            color: #444;
+            font-style: italic;
+        }
+    </style>
+</head>
+
+<body>
+
+    <h2>LoRaWAN ChMask Decoder with Spec Version Check</h2>
+
+    <p>Supports US915-like plans. Select spec version for alignment check:</p>
+
+    <label for="spec_version">Regional Parameters Version:</label>
+    <select id="spec_version">
+        <option value="old">Older (RP v1.0.2-era / ~2017–2020) — ChMaskCntl 7 = 125 kHz OFF</option>
+        <option value="current" selected>Current (RP002-1.0.5) — ChMaskCntl 7 = RFU (should reject)</option>
+    </select>
+
+    <label for="channels_list">Channels (one per line: freq MHz + BW 125/500, or index freq BW):</label>
+    <textarea id="channels_list">902.3 125
+902.5 125
+902.7 125
+902.9 125
+903.1 125
+903.3 125
+903.5 125
+903.7 125
+903.0 500</textarea>
+
+    <label for="chmask_hex">ChMask (4 hex digits):</label>
+    <input type="text" id="chmask_hex" maxlength="4" placeholder="0100" value="0100">
+
+    <label for="chmask_cntl">ChMaskCntl (0–7):</label>
+    <input type="number" id="chmask_cntl" min="0" max="7" value="7">
+
+    <button onclick="decode()">Decode & Check Alignment</button>
+
+    <div id="output"></div>
+
+    <script>
+        function decode() {
+            const spec = document.getElementById('spec_version').value;
+            const lines = document.getElementById('channels_list').value.trim().split('\n').map(l => l.trim()).filter(l => l);
+            const chmaskHex = document.getElementById('chmask_hex').value.trim().toLowerCase();
+            const cntl = parseInt(document.getElementById('chmask_cntl').value);
+
+            if (lines.length === 0) return showError("No channels entered.");
+            if (chmaskHex.length !== 4 || !/^[0-9a-f]{4}$/.test(chmaskHex)) return showError("Invalid ChMask hex.");
+            if (isNaN(cntl) || cntl < 0 || cntl > 7) return showError("Invalid ChMaskCntl.");
+
+            const low = parseInt(chmaskHex.substr(0, 2), 16);
+            const high = parseInt(chmaskHex.substr(2, 2), 16);
+            const mask = (high << 8) | low;
+
+            // Parse channels (same robust parser as before)
+            const channels = [];
+            let autoIdx = 0;
+            const parseErrors = [];
+
+            lines.forEach((line, ln) => {
+                const tokens = line.split(/[\s,;\t]+/).filter(t => t);
+                if (tokens.length < 2) { parseErrors.push(`Line ${ln + 1}: too few fields`); return; }
+
+                let idx = autoIdx;
+                let fPos = 0, bPos = 1;
+                if (!isNaN(parseInt(tokens[0])) && tokens.length >= 3) {
+                    idx = parseInt(tokens[0]);
+                    fPos = 1; bPos = 2;
+                }
+
+                const freq = parseFloat(tokens[fPos]);
+                const bw = parseInt(tokens[bPos]);
+
+                if (isNaN(freq) || freq < 100) { parseErrors.push(`Line ${ln + 1}: bad freq`); return; }
+                if (![125, 500].includes(bw)) { parseErrors.push(`Line ${ln + 1}: BW must be 125 or 500`); return; }
+
+                channels.push({ index: idx, freq, bw });
+                autoIdx++;
+            });
+
+            if (parseErrors.length) return showError("Parse errors:\n" + parseErrors.join("\n"));
+            if (channels.length === 0) return showError("No valid channels.");
+
+            const group125 = channels.filter(c => c.bw === 125);
+            const group500 = channels.filter(c => c.bw === 500);
+
+            let enabled = new Set();
+            let notes = [];
+            let specNote = "";
+
+            const isOldSpec = spec === "old";
+
+            if ([0, 1, 2, 3].includes(cntl)) {
+                const base = cntl * 16;
+                notes.push(`Bank ${cntl} (channels ${base}–${base + 15})`);
+                for (let b = 0; b < 16; b++) {
+                    if (mask & (1 << b)) {
+                        const ch = channels.find(c => c.index === base + b);
+                        if (ch) enabled.add(ch.index);
+                    }
+                }
+            } else if (cntl === 4) {
+                notes.push("Bank 4 (64–71)");
+                for (let b = 0; b < 16; b++) {
+                    if (mask & (1 << b)) {
+                        const ch = channels.find(c => c.index === 64 + b);
+                        if (ch) enabled.add(ch.index);
+                    }
+                }
+            } else if (cntl === 5) {
+                notes.push("All 125 kHz ON + mask on 500 kHz/high");
+                group125.forEach(c => enabled.add(c.index));
+                applyMaskToHigh(mask, channels, enabled, 64);
+            } else if (cntl === 6) {
+                notes.push("All 125 kHz OFF + mask on 500 kHz/high");
+                group125.forEach(c => enabled.delete(c.index));
+                applyMaskToHigh(mask, channels, enabled, 64);
+            } else if (cntl === 7) {
+                if (isOldSpec) {
+                    notes.push("Old spec (v1.0.2-era): All 125 kHz OFF + mask on 500 kHz/high");
+                    group125.forEach(c => enabled.delete(c.index));
+                    applyMaskToHigh(mask, channels, enabled, 64);
+                } else {
+                    notes.push("Current spec: ChMaskCntl=7 is RFU");
+                    specNote = "<div class='warning'>Strict RP002-1.0.5: ChMaskCntl=7 is RFU → device should reject the LinkADRReq (ChannelMaskAck=0).</div>";
+                }
+            }
+
+            // Helper to apply mask to high channels
+            function applyMaskToHigh(m, chs, enSet, presumedBase = 64) {
+                let highBase = presumedBase;
+                if (chs.length > 0) {
+                    const maxIdx = Math.max(...chs.map(c => c.index));
+                    highBase = Math.max(presumedBase, maxIdx - 15);
+                }
+                for (let b = 0; b < 16; b++) {
+                    const target = highBase + b;
+                    const ch = chs.find(c => c.index === target);
+                    if (ch && (m & (1 << b))) enSet.add(ch.index);
+                }
+            }
+
+            // Build output
+            let out = `<strong>Spec version:</strong> ${isOldSpec ? 'Older (RP v1.0.2-era)' : 'Current (RP002-1.0.5)'}\n`;
+            out += `<strong>Channels:</strong> ${channels.length} total (${group125.length}×125 kHz, ${group500.length}×500 kHz)\n`;
+            out += `<strong>ChMask:</strong> 0x${mask.toString(16).padStart(4, '0')} (bin ${mask.toString(2).padStart(16, '0')})\n`;
+            out += `<strong>ChMaskCntl:</strong> ${cntl}\n\n`;
+
+            if (notes.length) out += notes.join('\n') + '\n\n';
+
+            out += "<strong>Enabled channels (practical behavior):</strong>\n";
+            if (enabled.size === 0) {
+                out += "  None\n";
+            } else {
+                [...enabled].sort((a, b) => a - b).forEach(i => {
+                    const ch = channels.find(c => c.index === i);
+                    out += `  Ch ${String(ch.index).padStart(3)} | ${ch.freq.toFixed(1)} MHz | ${ch.bw} kHz\n`;
+                });
+            }
+
+            if (specNote) out += '\n' + specNote;
+
+            document.getElementById('output').innerHTML = out;
+        }
+
+        function showError(msg) {
+            document.getElementById('output').innerHTML = `<div class="error">Error:\n${msg}</div>`;
+        }
+    </script>
+</body>
+
+</html>
